@@ -9449,42 +9449,32 @@ export async function saveMetadata() {
     return await saveChatConditional();
 }
 
-/**
- * Hard ceiling on how long saveChatConditional() will hold the save lock, in ms.
- * Guards against an await inside saveChat() that never settles.
- * @type {number}
- */
-const SAVE_CHAT_HARD_TIMEOUT = 60000;
+// Warn about a stalled save without letting another write race it.
+const SAVE_CHAT_WARNING_TIMEOUT = 60000;
 
 export async function saveChatConditional() {
     try {
-        await waitUntilCondition(() => !isChatSaving, DEFAULT_SAVE_EDIT_TIMEOUT, 100);
+        await waitUntilCondition(() => {
+            if (isChatSaving) {
+                return false;
+            }
+            // Claim the lock in the same synchronous step that observes it free.
+            isChatSaving = true;
+            return true;
+        }, DEFAULT_SAVE_EDIT_TIMEOUT, 100);
     } catch {
         console.warn('Timeout waiting for chat to save');
         return;
     }
 
+    let saveTimer;
     try {
         cancelDebouncedChatSave();
-
-        isChatSaving = true;
-
-        // saveChat() can await a promise that never settles - notably the chat
-        // integrity Popup.show.input(), which waits on user input with no timeout.
-        // If that never resolves, the finally block below never runs, isChatSaving
-        // stays true for the life of the page, and every subsequent call bails out
-        // at the guard above and silently returns without saving. Race it so the
-        // lock is always released.
-        const savePromise = selected_group ? saveGroupChat(selected_group, true) : saveChat();
-        let saveTimer;
-        const saveTimeout = new Promise((_, reject) => {
-            saveTimer = setTimeout(() => reject(new Error('saveChat did not settle within the timeout; releasing the save lock')), SAVE_CHAT_HARD_TIMEOUT);
-        });
-        try {
-            await Promise.race([savePromise, saveTimeout]);
-        } finally {
-            clearTimeout(saveTimer);
-        }
+        saveTimer = setTimeout(() => {
+            console.warn('Chat save is still pending; keeping the save lock until it finishes.');
+        }, SAVE_CHAT_WARNING_TIMEOUT);
+        // An integrity confirmation may still lead to a write after the warning.
+        await (selected_group ? saveGroupChat(selected_group, true) : saveChat());
 
         // Save token and prompts cache to IndexedDB storage
         saveTokenCache();
@@ -9492,6 +9482,7 @@ export async function saveChatConditional() {
     } catch (error) {
         console.error('Error saving chat', error);
     } finally {
+        clearTimeout(saveTimer);
         isChatSaving = false;
     }
 }
