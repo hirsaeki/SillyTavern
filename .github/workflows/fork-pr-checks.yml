@@ -1,0 +1,49 @@
+name: Fork PR Checks
+
+on:
+  pull_request:
+    branches: [release, staging]
+    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  merge-labels:
+    name: Fork merge-blocking labels
+    if: github.repository == 'hirsaeki/SillyTavern'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject merge-blocking labels
+        run: |
+          jq -er '
+            [.pull_request.labels[].name
+             | select(. == "⛔ Don\u0027t Merge" or . == "🔨 Needs Work"
+                 or . == "🔬 Needs Testing" or . == "⛔ Waiting For External/Upstream"
+                 or . == "❗ Against Release Branch" or . == "💥💣 Breaking Changes")]
+            | if length == 0 then "No merge-blocking labels."
+              else error("Merge-blocking labels: \(join(", "))") end
+          ' "$GITHUB_EVENT_PATH"
+
+  code:
+    name: Fork ESLint and unit tests
+    if: github.repository == 'hirsaeki/SillyTavern'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@cdca7365b2dadb8aad0a33bc7601856ffabcc48e # v4.3.0
+        with:
+          node-version: 24
+
+      - run: npm ci --ignore-scripts
+      - run: npm ci --ignore-scripts --prefix tests
+      - run: npm run lint
+      - run: npm run test:unit --prefix tests
