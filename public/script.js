@@ -111,6 +111,8 @@ import {
     loadProxyPresets,
     selected_proxy,
     initOpenAI,
+    isCustomConnectionTransition,
+    deferSettingsSaveForCustomConnection,
 } from './scripts/openai.js';
 
 import {
@@ -804,6 +806,7 @@ function initStandaloneMode() {
 }
 
 export function cancelStatusCheck(reason = 'Manually cancelled status check') {
+    if (isCustomConnectionTransition()) return;
     abortStatusCheck?.abort(new AbortReason(reason));
     abortStatusCheck = new AbortController();
     setOnlineStatus('no_connection');
@@ -3306,14 +3309,15 @@ export async function getExtensionPrompt(position = extension_prompt_types.IN_PR
         }
         return true;
     };
-    const promptPromises = Object.keys(extension_prompts)
+    const candidates = Object.keys(extension_prompts)
         .sort()
         .map((x) => extension_prompts[x])
         .filter(x => x.position == position && x.value)
         .filter(x => depth === undefined || x.depth === undefined || x.depth === depth)
-        .filter(x => role === undefined || x.role === undefined || x.role === role)
-        .filter(filterByFunction);
-    const prompts = await Promise.all(promptPromises);
+        .filter(x => role === undefined || x.role === undefined || x.role === role);
+    // The filter function may be async, so it cannot be passed to Array.filter directly
+    const passes = await Promise.all(candidates.map(filterByFunction));
+    const prompts = candidates.filter((_, index) => passes[index]);
 
     let values = prompts.map(x => x.value.trim()).join(separator);
     if (wrap && values.length && !values.startsWith(separator)) {
@@ -3694,7 +3698,7 @@ class StreamingProcessor {
 
             // Token count update.
             const tokenCountText = this.reasoningHandler.reasoning + processedText;
-            const currentTokenCount = isFinal && power_user.message_token_count_enabled ? await getTokenCountAsync(tokenCountText, 0) : 0;
+            const currentTokenCount = isFinal && power_user.message_token_count_enabled ? await this.#getTokenCount(tokenCountText) : 0;
             if (currentTokenCount) {
                 chat[messageId].extra.token_count = currentTokenCount;
                 if (this.messageTokenCounterDom instanceof HTMLElement) {
@@ -3740,6 +3744,29 @@ class StreamingProcessor {
 
         if (!scrollLock) {
             scrollChatToBottom({ waitForFrame: true });
+        }
+    }
+
+    /**
+     * Gets the final message token count, returning promptly if generation is stopped while the count is pending.
+     * A generation that was stopped before this point still gets counted: Stop aborts first and finalizes after,
+     * so bailing out on an already aborted signal would drop the count of every stopped message.
+     * @param {string} text Message text to count
+     * @returns {Promise<number>} Token count, or 0 if generation was aborted while counting
+     */
+    async #getTokenCount(text) {
+        const signal = this.abortController.signal;
+
+        let onAbort;
+        const aborted = new Promise(resolve => {
+            onAbort = () => resolve(0);
+            signal.addEventListener('abort', onAbort, { once: true });
+        });
+
+        try {
+            return await Promise.race([getTokenCountAsync(text, 0), aborted]);
+        } finally {
+            signal.removeEventListener('abort', onAbort);
         }
     }
 
@@ -4524,6 +4551,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         return {
             ...chatItem,
             mes: regexedMessage,
+            original_mes: message,
             index,
         };
     }));
@@ -4774,7 +4802,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             chat2[i] = coreChat[j].mes;
             if (i === 0 && isContinue) {
                 chat2[i] = chat2[i].slice(0, chat2[i].lastIndexOf(coreChat[j].mes) + coreChat[j].mes.length);
-                continue_mag = coreChat[j].mes;
+                continue_mag = coreChat[j].original_mes ?? coreChat[j].mes;
             }
             continue;
         }
@@ -4807,7 +4835,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             chat2[i] = chat2[i].includes(FORMAT_TOKEN)
                 ? chat2[i].slice(0, chat2[i].lastIndexOf(FORMAT_TOKEN))
                 : chat2[i].slice(0, chat2[i].lastIndexOf(coreChat[j].mes) + coreChat[j].mes.length);
-            continue_mag = coreChat[j].mes;
+            continue_mag = coreChat[j].original_mes ?? coreChat[j].mes;
         }
 
         if (coreChat[j].is_user) {
@@ -5383,7 +5411,6 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         console.debug(`pushed prompt bits to itemizedPrompts array. Length is now: ${itemizedPrompts.length}`);
 
         if (isStreamingEnabled() && type !== 'quiet') {
-            continue_mag = promptReasoning.removePrefix(continue_mag);
             streamingProcessor = new StreamingProcessor(type, force_name2, generation_started, continue_mag, promptReasoning);
             if (isContinue) {
                 // Save reply does add cycle text to the prompt, so it's not needed here
@@ -5507,7 +5534,6 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         }
 
         if (isContinue) {
-            continue_mag = promptReasoning.removePrefix(continue_mag);
             getMessage = continue_mag + getMessage;
         }
 
@@ -7149,6 +7175,7 @@ export function setCharacterName(value) {
  * @param {string|'no_connection'} value Connection status value
  */
 export function setOnlineStatus(value) {
+    if (isCustomConnectionTransition()) return;
     const previousStatus = online_status;
     online_status = value;
     displayOnlineStatus();
@@ -7390,7 +7417,7 @@ export function saveChatDebounced() {
  * @param {boolean} [options.force] Force the saving despite the integrity check result
  * @param {ChatMessage[]} [options.chatData] Chat snapshot to save instead of the current in-memory chat
  *
- * @returns {Promise<void>}
+ * @returns {Promise<boolean|void>} True if the write completed successfully.
  */
 export async function saveChat({ chatName, withMetadata, mesId, force = false, chatData = undefined } = {}) {
     if (selected_group) {
@@ -7403,6 +7430,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
         [chatName, withMetadata, mesId, force] = arguments;
     }
 
+    const saveTarget = getChatSaveTarget();
     const metadata = { ...chat_metadata, ...(withMetadata || {}) };
     const fileName = chatName ?? characters[this_chid]?.chat;
 
@@ -7447,7 +7475,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
         const result = await fetch('/api/chats/save', saveChatRequest);
 
         if (result.ok) {
-            return;
+            return true;
         }
 
         const errorData = await result.json();
@@ -7464,6 +7492,11 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
             { okButton: 'OK', cancelButton: false },
         );
 
+        if (saveTarget !== getChatSaveTarget()) {
+            console.warn('Chat changed while awaiting an overwrite confirmation; not saving.');
+            return;
+        }
+
         const forceSaveConfirmed = popupResult === 'OVERWRITE';
 
         if (!forceSaveConfirmed) {
@@ -7472,7 +7505,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
             return;
         }
 
-        await saveChat({ chatName, withMetadata, mesId, force: true });
+        return await saveChat({ chatName: fileName, withMetadata, mesId, force: true, chatData });
     } catch (error) {
         console.error(error);
         toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Chat could not be saved`);
@@ -8049,6 +8082,7 @@ export async function getSettings(initLoaderHandle = null) {
 
 //MARK: saveSettings()
 export async function saveSettings(loopCounter = 0) {
+    if (deferSettingsSaveForCustomConnection()) return;
     if (!settingsReady) {
         console.warn('Settings not ready, scheduling another save');
         saveSettingsDebounced();
@@ -8138,8 +8172,10 @@ export function setGenerationParamsFromPreset(preset) {
 // Common code for message editor done and auto-save
 function updateMessage(div) {
     const mesBlock = div.closest('.mes_block');
-    let text = mesBlock.find('.edit_textarea').val()
-        ?? mesBlock.find('.mes_text').text();
+    let text = mesBlock.find('.edit_textarea').val();
+    if (typeof text !== 'string') {
+        return;
+    }
     const mesElement = div.closest('.mes');
     const mes = chat[mesElement.attr('mesid')];
 
@@ -8216,7 +8252,11 @@ function openMessageDelete(fromSlashCommand, deleteToolCalls = true) {
 }
 
 function messageEditAuto(div) {
-    const { mesBlock, text, mes, bias } = updateMessage(div);
+    const updatedMessage = updateMessage(div);
+    if (!updatedMessage) {
+        return;
+    }
+    const { mesBlock, text, mes, bias } = updatedMessage;
 
     mesBlock.find('.mes_text').val('');
     mesBlock.find('.mes_text').val(messageFormatting(
@@ -8400,7 +8440,13 @@ async function messageEditDone(div) {
         return;
     }
 
-    let { mesBlock, text, mes, bias } = updateMessage(div);
+    const updatedMessage = updateMessage(div);
+    if (!updatedMessage) {
+        // The editor textarea is gone, so there is nothing to save. Close the editor instead of leaving it half open.
+        await messageEditCancel(this_edit_mes_id);
+        return;
+    }
+    let { mesBlock, text, mes, bias } = updatedMessage;
 
     await eventSource.emit(event_types.MESSAGE_EDITED, this_edit_mes_id);
     text = chat[this_edit_mes_id]?.mes ?? text;
@@ -9409,31 +9455,66 @@ export async function saveMetadata() {
     return await saveChatConditional();
 }
 
+// A slow save keeps the lock; later requests for the same chat are coalesced.
+const SAVE_CHAT_WARNING_TIMEOUT = 60000;
+let activeChatSaveTarget;
+let saveAgain = false;
+
+function getChatSaveTarget() {
+    const chatId = getCurrentChatId();
+    if (!chatId) return undefined;
+    return JSON.stringify([selected_group || null, selected_group ? null : characters[this_chid]?.avatar, chatId]);
+}
+
 export async function saveChatConditional() {
+    const target = getChatSaveTarget();
     try {
-        await waitUntilCondition(() => !isChatSaving, DEFAULT_SAVE_EDIT_TIMEOUT, 100);
+        await waitUntilCondition(() => {
+            if (isChatSaving) {
+                return false;
+            }
+            // Claim the lock in the same synchronous step that observes it free.
+            isChatSaving = true;
+            return true;
+        }, DEFAULT_SAVE_EDIT_TIMEOUT, 100);
     } catch {
-        console.warn('Timeout waiting for chat to save');
+        if (target && target === activeChatSaveTarget && target === getChatSaveTarget()) {
+            saveAgain = true;
+        } else {
+            console.warn('Timeout waiting for chat to save');
+        }
         return;
     }
 
+    activeChatSaveTarget = target;
     try {
         cancelDebouncedChatSave();
+        while (target === getChatSaveTarget()) {
+            saveAgain = false;
+            const saveTimer = setTimeout(() => {
+                toastr.warning(t`Chat save is still pending. Finish any open confirmation before retrying.`);
+            }, SAVE_CHAT_WARNING_TIMEOUT);
+            let saved;
+            try {
+                saved = await (selected_group ? saveGroupChat(selected_group, true) : saveChat());
+            } finally {
+                clearTimeout(saveTimer);
+            }
 
-        isChatSaving = true;
+            if (target !== getChatSaveTarget()) break;
 
-        if (selected_group) {
-            await saveGroupChat(selected_group, true);
-        } else {
-            await saveChat();
+            // Save token and prompts cache to IndexedDB storage.
+            saveTokenCache();
+            saveItemizedPrompts(getCurrentChatId());
+
+            // Do not retry on error, declined overwrite, or a temporary chat.
+            if (!saved || !target || !saveAgain) break;
         }
-
-        // Save token and prompts cache to IndexedDB storage
-        saveTokenCache();
-        saveItemizedPrompts(getCurrentChatId());
     } catch (error) {
         console.error('Error saving chat', error);
     } finally {
+        activeChatSaveTarget = undefined;
+        saveAgain = false;
         isChatSaving = false;
     }
 }
@@ -11747,7 +11828,7 @@ jQuery(async function () {
         cancelStatusCheck('Canceled because main api changed');
         changeMainAPI();
         saveSettingsDebounced();
-        await eventSource.emit(event_types.MAIN_API_CHANGED, { apiId: main_api });
+        if (!isCustomConnectionTransition()) await eventSource.emit(event_types.MAIN_API_CHANGED, { apiId: main_api });
     });
 
     ////////////////// OPTIMIZED RANGE SLIDER LISTENERS////////////////
