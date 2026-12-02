@@ -618,7 +618,7 @@ function resetSelectedGroup() {
  * @param {string} groupId Group ID
  * @param {boolean} shouldSaveGroup Whether to save the group after saving the chat
  * @param {boolean} force Force the saving on integrity error
- * @returns {Promise<void>} A promise that resolves when the group chat has been saved.
+ * @returns {Promise<boolean|void>} True if the write completed successfully.
  */
 async function saveGroupChat(groupId, shouldSaveGroup, force = false) {
     const group = groups.find(x => x.id == groupId);
@@ -627,6 +627,7 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false) {
         return;
     }
     const chatId = group.chat_id;
+    const selectedGroupAtStart = selected_group;
     group.date_last_chat = Date.now();
     /** @type {ChatHeader} */
     const chatHeader = {
@@ -658,6 +659,11 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false) {
             { okButton: 'OK', cancelButton: false },
         );
 
+        if (selected_group !== selectedGroupAtStart || group.chat_id !== chatId) {
+            console.warn('Group chat changed while awaiting an overwrite confirmation; not saving.');
+            return;
+        }
+
         const forceSaveConfirmed = popupResult === 'OVERWRITE';
 
         if (!forceSaveConfirmed) {
@@ -666,12 +672,13 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false) {
             return;
         }
 
-        await saveGroupChat(groupId, shouldSaveGroup, true);
+        return await saveGroupChat(groupId, shouldSaveGroup, true);
     }
 
     if (shouldSaveGroup) {
         await editGroup(groupId, false, false);
     }
+    return true;
 }
 
 /**

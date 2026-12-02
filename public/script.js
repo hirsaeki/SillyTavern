@@ -7417,7 +7417,7 @@ export function saveChatDebounced() {
  * @param {boolean} [options.force] Force the saving despite the integrity check result
  * @param {ChatMessage[]} [options.chatData] Chat snapshot to save instead of the current in-memory chat
  *
- * @returns {Promise<void>}
+ * @returns {Promise<boolean|void>} True if the write completed successfully.
  */
 export async function saveChat({ chatName, withMetadata, mesId, force = false, chatData = undefined } = {}) {
     if (selected_group) {
@@ -7430,6 +7430,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
         [chatName, withMetadata, mesId, force] = arguments;
     }
 
+    const saveTarget = getChatSaveTarget();
     const metadata = { ...chat_metadata, ...(withMetadata || {}) };
     const fileName = chatName ?? characters[this_chid]?.chat;
 
@@ -7474,7 +7475,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
         const result = await fetch('/api/chats/save', saveChatRequest);
 
         if (result.ok) {
-            return;
+            return true;
         }
 
         const errorData = await result.json();
@@ -7491,6 +7492,11 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
             { okButton: 'OK', cancelButton: false },
         );
 
+        if (saveTarget !== getChatSaveTarget()) {
+            console.warn('Chat changed while awaiting an overwrite confirmation; not saving.');
+            return;
+        }
+
         const forceSaveConfirmed = popupResult === 'OVERWRITE';
 
         if (!forceSaveConfirmed) {
@@ -7499,7 +7505,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
             return;
         }
 
-        await saveChat({ chatName, withMetadata, mesId, force: true });
+        return await saveChat({ chatName: fileName, withMetadata, mesId, force: true, chatData });
     } catch (error) {
         console.error(error);
         toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Chat could not be saved`);
@@ -9449,10 +9455,19 @@ export async function saveMetadata() {
     return await saveChatConditional();
 }
 
-// Warn about a stalled save without letting another write race it.
+// A slow save keeps the lock; later requests for the same chat are coalesced.
 const SAVE_CHAT_WARNING_TIMEOUT = 60000;
+let activeChatSaveTarget;
+let saveAgain = false;
+
+function getChatSaveTarget() {
+    const chatId = getCurrentChatId();
+    if (!chatId) return undefined;
+    return JSON.stringify([selected_group || null, selected_group ? null : characters[this_chid]?.avatar, chatId]);
+}
 
 export async function saveChatConditional() {
+    const target = getChatSaveTarget();
     try {
         await waitUntilCondition(() => {
             if (isChatSaving) {
@@ -9463,26 +9478,43 @@ export async function saveChatConditional() {
             return true;
         }, DEFAULT_SAVE_EDIT_TIMEOUT, 100);
     } catch {
-        console.warn('Timeout waiting for chat to save');
+        if (target && target === activeChatSaveTarget && target === getChatSaveTarget()) {
+            saveAgain = true;
+        } else {
+            console.warn('Timeout waiting for chat to save');
+        }
         return;
     }
 
-    let saveTimer;
+    activeChatSaveTarget = target;
     try {
         cancelDebouncedChatSave();
-        saveTimer = setTimeout(() => {
-            console.warn('Chat save is still pending; keeping the save lock until it finishes.');
-        }, SAVE_CHAT_WARNING_TIMEOUT);
-        // An integrity confirmation may still lead to a write after the warning.
-        await (selected_group ? saveGroupChat(selected_group, true) : saveChat());
+        while (target === getChatSaveTarget()) {
+            saveAgain = false;
+            const saveTimer = setTimeout(() => {
+                toastr.warning(t`Chat save is still pending. Finish any open confirmation before retrying.`);
+            }, SAVE_CHAT_WARNING_TIMEOUT);
+            let saved;
+            try {
+                saved = await (selected_group ? saveGroupChat(selected_group, true) : saveChat());
+            } finally {
+                clearTimeout(saveTimer);
+            }
 
-        // Save token and prompts cache to IndexedDB storage
-        saveTokenCache();
-        saveItemizedPrompts(getCurrentChatId());
+            if (target !== getChatSaveTarget()) break;
+
+            // Save token and prompts cache to IndexedDB storage.
+            saveTokenCache();
+            saveItemizedPrompts(getCurrentChatId());
+
+            // Do not retry on error, declined overwrite, or a temporary chat.
+            if (!saved || !target || !saveAgain) break;
+        }
     } catch (error) {
         console.error('Error saving chat', error);
     } finally {
-        clearTimeout(saveTimer);
+        activeChatSaveTarget = undefined;
+        saveAgain = false;
         isChatSaving = false;
     }
 }
